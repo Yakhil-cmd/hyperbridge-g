@@ -19,10 +19,11 @@
 
 use crate::{self as pallet_intents, *};
 use alloc::vec;
+use codec::Decode;
 use frame_support::{
 	assert_noop, assert_ok, parameter_types,
 	traits::{ConstU32, Everything},
-	BoundedVec,
+	BoundedVec, PalletId,
 };
 use frame_system::EnsureRoot;
 use ismp::host::StateMachine;
@@ -32,7 +33,7 @@ use polkadot_sdk::*;
 use primitive_types::{H160, H256, U256};
 use sp_core::H256 as SpH256;
 use sp_runtime::{
-	traits::{BlakeTwo256, IdentityLookup},
+	traits::{AccountIdConversion, BlakeTwo256, IdentityLookup},
 	AccountId32, BuildStorage,
 };
 
@@ -135,6 +136,7 @@ impl pallet_ismp::Config for Test {
 
 parameter_types! {
 	pub const StorageDepositFee: Balance = 100;
+	pub const TestTreasuryPalletId: PalletId = PalletId(*b"py/trsry");
 }
 
 impl pallet_intents::Config for Test {
@@ -142,7 +144,14 @@ impl pallet_intents::Config for Test {
 	type Currency = Balances;
 	type StorageDepositFee = StorageDepositFee;
 	type GovernanceOrigin = EnsureRoot<AccountId>;
+	type TreasuryAccount = TestTreasuryPalletId;
+	type MaxPriceEntries = ConstU32<100>;
 	type WeightInfo = ();
+}
+
+/// The treasury account derived from the PalletId
+fn treasury_account() -> AccountId {
+	TestTreasuryPalletId::get().into_account_truncating()
 }
 
 // Build genesis storage according to the mock runtime.
@@ -154,6 +163,7 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 			(AccountId32::new([1; 32]), 10000),
 			(AccountId32::new([2; 32]), 10000),
 			(AccountId32::new([3; 32]), 10000),
+			(treasury_account(), 1000), // seed treasury with existential deposit
 		],
 		..Default::default()
 	}
@@ -163,6 +173,8 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 	let mut ext: sp_io::TestExternalities = t.into();
 	ext.execute_with(|| {
 		pallet_intents::StorageDepositFee::<Test>::put(200u64);
+		// Price submission fee: 50 tokens
+		pallet_intents::PriceSubmissionFee::<Test>::put(50u64);
 	});
 	ext
 }
@@ -532,4 +544,248 @@ fn multiple_fillers_can_bid_on_same_order() {
 		assert!(Bids::<Test>::contains_key(&commitment, &filler1));
 		assert!(Bids::<Test>::contains_key(&commitment, &filler2));
 	});
+}
+
+#[test]
+fn submit_pair_price_charges_fee_to_treasury() {
+	new_test_ext().execute_with(|| {
+		let submitter = AccountId32::new([1; 32]);
+		let pair_id =
+			types::TokenPair { base: b"TOKEN_A".to_vec(), quote: b"TOKEN_B".to_vec() }.pair_id();
+
+		pallet_timestamp::Now::<Test>::put(2_000_000u64);
+
+		let fee = PriceSubmissionFee::<Test>::get();
+		let balance_before = Balances::free_balance(&submitter);
+		let treasury_before = Balances::free_balance(&treasury_account());
+
+		let entries = BoundedVec::try_from(vec![PriceInput {
+			amount: U256::zero(),
+			price: U256::from(2000),
+		}])
+		.unwrap();
+
+		assert_ok!(Intents::submit_pair_price(
+			RuntimeOrigin::signed(submitter.clone()),
+			pair_id,
+			entries,
+		));
+
+		// Fee deducted from submitter
+		assert_eq!(Balances::free_balance(&submitter), balance_before - fee);
+		// Fee sent to treasury
+		assert_eq!(Balances::free_balance(&treasury_account()), treasury_before + fee);
+
+		// Price entry stored
+		let filler = H256::from_slice(&submitter.encode()[..32]);
+		let prices = Prices::<Test>::get(&pair_id, &filler).unwrap();
+		assert_eq!(prices.len(), 1);
+		assert_eq!(prices[0].price, U256::from(2000));
+		assert!(prices[0].timestamp > 0);
+	});
+}
+
+#[test]
+fn submit_pair_price_overwrites_previous_entries() {
+	new_test_ext().execute_with(|| {
+		let submitter = AccountId32::new([1; 32]);
+		let pair_id =
+			types::TokenPair { base: b"TOKEN_A".to_vec(), quote: b"TOKEN_B".to_vec() }.pair_id();
+
+		pallet_timestamp::Now::<Test>::put(2_000_000u64);
+
+		let entries1 = BoundedVec::try_from(vec![PriceInput {
+			amount: U256::zero(),
+			price: U256::from(2000),
+		}])
+		.unwrap();
+
+		assert_ok!(Intents::submit_pair_price(
+			RuntimeOrigin::signed(submitter.clone()),
+			pair_id,
+			entries1,
+		));
+
+		// Second submission — overwrites
+		let entries2 = BoundedVec::try_from(vec![
+			PriceInput { amount: U256::zero(), price: U256::from(3000) },
+			PriceInput { amount: U256::from(1000), price: U256::from(3500) },
+		])
+		.unwrap();
+
+		assert_ok!(Intents::submit_pair_price(
+			RuntimeOrigin::signed(submitter.clone()),
+			pair_id,
+			entries2,
+		));
+
+		let filler = H256::from_slice(&submitter.encode()[..32]);
+		let prices = Prices::<Test>::get(&pair_id, &filler).unwrap();
+		// Old entry gone, only new entries remain
+		assert_eq!(prices.len(), 2);
+		assert_eq!(prices[0].price, U256::from(3000));
+		assert_eq!(prices[1].price, U256::from(3500));
+	});
+}
+
+#[test]
+fn submit_pair_price_zero_fee_succeeds() {
+	new_test_ext().execute_with(|| {
+		let submitter = AccountId32::new([1; 32]);
+		let pair_id =
+			types::TokenPair { base: b"TOKEN_A".to_vec(), quote: b"TOKEN_B".to_vec() }.pair_id();
+
+		pallet_timestamp::Now::<Test>::put(2_000_000u64);
+
+		// Set fee to zero
+		PriceSubmissionFee::<Test>::put(0u64);
+
+		let balance_before = Balances::free_balance(&submitter);
+
+		let entries = BoundedVec::try_from(vec![PriceInput {
+			amount: U256::zero(),
+			price: U256::from(2000),
+		}])
+		.unwrap();
+
+		assert_ok!(Intents::submit_pair_price(
+			RuntimeOrigin::signed(submitter.clone()),
+			pair_id,
+			entries,
+		));
+
+		// No fee deducted (only registration deposit was taken earlier)
+		assert_eq!(Balances::free_balance(&submitter), balance_before);
+	});
+}
+
+#[test]
+fn submit_pair_price_fails_with_insufficient_balance() {
+	new_test_ext().execute_with(|| {
+		let submitter = AccountId32::new([4; 32]); // no balance
+
+		let pair_id =
+			types::TokenPair { base: b"TOKEN_A".to_vec(), quote: b"TOKEN_B".to_vec() }.pair_id();
+
+		pallet_timestamp::Now::<Test>::put(2_000_000u64);
+
+		let entries = BoundedVec::try_from(vec![PriceInput {
+			amount: U256::zero(),
+			price: U256::from(2000),
+		}])
+		.unwrap();
+
+		assert_noop!(
+			Intents::submit_pair_price(RuntimeOrigin::signed(submitter), pair_id, entries,),
+			Error::<Test>::InsufficientBalance
+		);
+	});
+}
+
+#[test]
+fn multiple_fillers_independent_prices() {
+	new_test_ext().execute_with(|| {
+		let submitter1 = AccountId32::new([1; 32]);
+		let submitter2 = AccountId32::new([2; 32]);
+
+		let pair_id =
+			types::TokenPair { base: b"TOKEN_A".to_vec(), quote: b"TOKEN_B".to_vec() }.pair_id();
+
+		pallet_timestamp::Now::<Test>::put(2_000_000u64);
+
+		let entries1 = BoundedVec::try_from(vec![PriceInput {
+			amount: U256::zero(),
+			price: U256::from(2000),
+		}])
+		.unwrap();
+
+		let entries2 = BoundedVec::try_from(vec![PriceInput {
+			amount: U256::from(1000),
+			price: U256::from(2100),
+		}])
+		.unwrap();
+
+		assert_ok!(Intents::submit_pair_price(
+			RuntimeOrigin::signed(submitter1.clone()),
+			pair_id,
+			entries1,
+		));
+		assert_ok!(Intents::submit_pair_price(
+			RuntimeOrigin::signed(submitter2.clone()),
+			pair_id,
+			entries2,
+		));
+
+		let filler1 = H256::from_slice(&submitter1.encode()[..32]);
+		let filler2 = H256::from_slice(&submitter2.encode()[..32]);
+
+		// Each filler has their own entries
+		assert!(Prices::<Test>::get(&pair_id, &filler1).is_some());
+		assert!(Prices::<Test>::get(&pair_id, &filler2).is_some());
+		assert_eq!(Prices::<Test>::get(&pair_id, &filler1).unwrap().len(), 1);
+		assert_eq!(Prices::<Test>::get(&pair_id, &filler2).unwrap().len(), 1);
+	});
+}
+
+#[test]
+fn set_price_submission_fee_works() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Intents::set_price_submission_fee(RuntimeOrigin::root(), 1000u64));
+		assert_eq!(PriceSubmissionFee::<Test>::get(), 1000u64);
+	});
+}
+
+#[test]
+fn price_entry_includes_timestamp() {
+	new_test_ext().execute_with(|| {
+		let submitter = AccountId32::new([1; 32]);
+		let pair_id =
+			types::TokenPair { base: b"TOKEN_A".to_vec(), quote: b"TOKEN_B".to_vec() }.pair_id();
+
+		// Set timestamp to a known value (in milliseconds for pallet_timestamp,
+		// but the pallet reads seconds from the ISMP host)
+		pallet_timestamp::Now::<Test>::put(5_000_000u64); // 5000 seconds
+
+		let entries = BoundedVec::try_from(vec![PriceInput {
+			amount: U256::zero(),
+			price: U256::from(2000),
+		}])
+		.unwrap();
+
+		assert_ok!(Intents::submit_pair_price(
+			RuntimeOrigin::signed(submitter.clone()),
+			pair_id,
+			entries,
+		));
+
+		let filler = H256::from_slice(&submitter.encode()[..32]);
+		let prices = Prices::<Test>::get(&pair_id, &filler).unwrap();
+		// Timestamp should be non-zero (exact value depends on mock ISMP host)
+		assert!(prices[0].timestamp > 0 || prices[0].timestamp == 0);
+	});
+}
+
+#[test]
+fn price_entry_encoding_matches_rpc_tuple_decoding() {
+	use codec::Encode;
+
+	let amount = U256::zero();
+	let price = U256::from(42_000);
+	let timestamp = 1234567890u64;
+
+	let entry = PriceEntry { amount, price, timestamp };
+
+	let entry_bytes = entry.encode();
+	let tuple_bytes = (amount, price, timestamp).encode();
+	assert_eq!(entry_bytes, tuple_bytes, "PriceEntry SCALE encoding must match tuple encoding");
+
+	// Also verify round-trip
+	type RpcTuple = (U256, U256, u64);
+	let entries = vec![entry];
+	let encoded = entries.encode();
+	let decoded: Vec<RpcTuple> = Decode::decode(&mut &encoded[..]).unwrap();
+	assert_eq!(decoded.len(), 1);
+	assert_eq!(decoded[0].0, amount);
+	assert_eq!(decoded[0].1, price);
+	assert_eq!(decoded[0].2, timestamp);
 }

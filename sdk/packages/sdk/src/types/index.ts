@@ -1376,6 +1376,24 @@ export type IntentOrderStatusUpdate =
 			error: string
 	  }
 
+/**
+ * Price input for submitting pair prices to the intents coprocessor.
+ * All values are raw 18-decimal bigints as expected by the pallet.
+ * The frontend determines ranges from the curve points.
+ */
+export interface PriceInput {
+	amount: bigint
+	price: bigint
+}
+
+/** A quote from a single filler for a given amount, produced by interpolating their price entries */
+export interface Quote {
+	/** The filler's on-chain account address */
+	filler: string
+	/** The interpolated amount at the requested input (human-readable decimal string) */
+	amount: string
+}
+
 /** Result of selecting a bid and submitting to the bundler */
 export interface SelectBidResult {
 	userOp: PackedUserOperation

@@ -18,7 +18,6 @@
 use alloc::{vec, vec::Vec};
 use alloy_sol_types::SolValue;
 use codec::{Decode, DecodeWithMemTracking, Encode};
-
 use primitive_types::{H160, H256, U256};
 use scale_info::TypeInfo;
 
@@ -144,6 +143,48 @@ pub struct Bid<AccountId> {
 	pub user_op: Vec<u8>,
 }
 
+/// A recognized token pair for price tracking
+#[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, PartialEq, Eq)]
+pub struct TokenPair {
+	/// The base token symbol (e.g. "USDC")
+	pub base: Vec<u8>,
+	/// The quote token symbol (e.g. "cNGN")
+	pub quote: Vec<u8>,
+}
+
+impl TokenPair {
+	/// Compute a unique identifier: keccak256("base/quote")
+	pub fn pair_id(&self) -> H256 {
+		let mut data = Vec::with_capacity(self.base.len() + 1 + self.quote.len());
+		data.extend_from_slice(&self.base);
+		data.push(b'/');
+		data.extend_from_slice(&self.quote);
+		sp_io::hashing::keccak_256(&data).into()
+	}
+}
+
+/// Caller-provided price point for a token pair.
+#[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, PartialEq, Eq)]
+pub struct PriceInput {
+	/// The amount threshold for this price point, with 18 decimal places
+	pub amount: U256,
+	/// The price at this amount, with 18 decimal places
+	pub price: U256,
+}
+
+/// A price point stored on-chain. The frontend determines ranges from the curve points.
+#[derive(
+	Clone, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, PartialEq, Eq, PartialOrd, Ord,
+)]
+pub struct PriceEntry {
+	/// The amount threshold for this price point, with 18 decimal places
+	pub amount: U256,
+	/// The price at this amount, with 18 decimal places
+	pub price: U256,
+	/// Unix timestamp (seconds) when this entry was submitted
+	pub timestamp: u64,
+}
+
 impl IntentGatewayParams {
 	/// Apply an update to the current parameters, returning a new instance
 	pub fn update(&self, update: ParamsUpdate) -> Self {
@@ -241,6 +282,7 @@ mod sol_types {
 			bytes sourceChain;
 			TokenDecimal[] tokens;
 		}
+
 	}
 }
 

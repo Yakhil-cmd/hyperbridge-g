@@ -1,0 +1,103 @@
+---
+title: Price Submission Protocol
+description: Fee based price submission system for the intents coprocessor pallet
+---
+
+# Price Submission Protocol
+
+## Overview
+
+The intents system needs onchain price data for token pairs to function correctly. Rather than relying on external oracles, the protocol allows anyone to submit prices for governance approved token pairs by paying a per submission fee. The fee is transferred to the treasury. Each submission overwrites the submitter's previous prices for that pair, so there is no accumulation of stale data, only the latest prices from each filler are stored.
+
+## Submitting Prices
+
+The `submit_pair_price` extrinsic on the intents coprocessor pallet is the entry point for all price submissions. It accepts a pair ID and a bounded list of price entries. All prices and amount ranges are encoded as U256 values scaled by 10^18, giving 18 decimal places of precision.
+
+Submissions are batched. Each call accepts up to `MaxPriceEntries` entries (a compile time constant configurable per runtime), where each entry specifies an amount threshold and the corresponding price of the base token in terms of the quote token. This makes it possible to quote different rates for different order sizes in a single transaction. For example, a submitter might quote USDC/CNGN at 1414 for amounts starting at 0, and 1420 for amounts starting at 1000.
+
+Each price entry contains two fields. The `amount` field is the base token amount threshold at which this price applies. The `price` field is the cost of one unit of the base token in terms of the quote token. The pallet rejects empty submissions. When stored onchain, each entry becomes a `PriceEntry` that also includes a Unix timestamp of when the submission was made.
+
+## Fee Model
+
+Every call to `submit_pair_price` charges a fee from the submitter's balance. The fee is transferred to the treasury via `Currency::transfer`. The fee amount is set by governance through the `set_price_submission_fee` extrinsic. If the fee is zero, submissions are free.
+
+This design discourages spam while keeping the barrier to entry low for active market participants.
+
+## Storage Model
+
+Prices are stored in a `StorageDoubleMap` keyed by `(pair_id, filler)`. Each filler's entry for a pair is a bounded vector of their latest price entries. Submitting new prices for a pair completely replaces the filler's previous entries. There is no merging or appending.
+
+This means each filler maintains exactly one set of prices per pair. Resubmissions are cheap because they simply overwrite the existing data. There is no need for cleanup or expiry mechanisms. The frontend can filter by filler or timestamp freshness as needed.
+
+## RPC
+
+The `intents_getPairPrices(pair_id)` RPC endpoint returns all price entries for a given token pair across all fillers. The raw onchain values (U256 scaled by 10^18) are converted to human readable decimal strings with fractional precision preserved. For example, an onchain value of 1414500000000000000000 is returned as the string "1414.5". Each returned entry includes the `amount` threshold, the `price`, the `filler` account hash, and the `timestamp`.
+
+## Simplex Filler Integration
+
+The simplex filler submits price updates automatically as part of the FX strategy. When the filler starts and a `hyperfx` strategy is configured with a `pairId`, the FX strategy spawns a periodic task that converts its ask price curve into onchain price entries and submits them via `IntentsCoprocessor.submitPairPrice()`. There is no separate price configuration section; the prices come directly from the strategy's existing ask price curve, which is the same curve used to evaluate order profitability.
+
+The task runs on a configurable interval (defaulting to every 5 minutes). An initial submission is triggered shortly after startup so that prices are available immediately rather than waiting for the first interval to elapse.
+
+### Configuration
+
+Price submission is enabled by adding a `pairId` to the `hyperfx` strategy in the filler TOML configuration file. The ask price curve points are converted into price entries automatically, where each point on the curve defines a price range.
+
+```toml
+[[strategies]]
+type = "hyperfx"
+pairId = "0x..."                    # Onchain pair ID (keccak256 of base_address ++ quote_address)
+maxOrderUsd = "5000"
+
+[[strategies.askPriceCurve]]
+amount = "0"
+price = "1414"
+
+[[strategies.askPriceCurve]]
+amount = "1000"
+price = "1420"
+
+[[strategies.bidPriceCurve]]
+amount = "0"
+price = "1500"
+
+[[strategies.bidPriceCurve]]
+amount = "1000"
+price = "1490"
+
+[strategies.exoticTokenAddresses]
+"EVM-56" = "0xabc..."
+
+[strategies.stablecoinAddresses]
+"EVM-56" = "0xdef..."
+```
+
+The ask curve points are sorted by amount and each point becomes a price entry. The range for each entry spans from that point's amount to just below the next point's amount. The last point extends to a large upper bound. Amounts and prices are converted to 18 decimal format before submission.
+
+Each submission pays a fee to the treasury. Subsequent submissions for the same pair overwrite the previous entries, keeping only the latest prices onchain.
+
+### SDK Usage
+
+The `IntentsCoprocessor` class in `@hyperbridge/sdk` exposes methods for price submission directly. These methods accept raw 18 decimal bigint values.
+
+```typescript
+import { IntentsCoprocessor } from "@hyperbridge/sdk"
+import { parseUnits } from "viem"
+
+const coprocessor = await IntentsCoprocessor.connect(wsUrl, substratePrivateKey)
+
+// Submit prices for a token pair (values in 18 decimal format)
+// Each submission overwrites previous entries for this filler + pair
+await coprocessor.submitPairPrice("0x...", [
+  { amount: parseUnits("0", 18), price: parseUnits("1414", 18) },
+  { amount: parseUnits("1000", 18), price: parseUnits("1420", 18) },
+])
+```
+
+## Governance Parameters
+
+The protocol has several parameters that are stored onchain and updatable through governance extrinsics.
+
+`PriceSubmissionFee` is the fee charged per submission, transferred to the treasury. Set via `set_price_submission_fee`.
+
+`MaxPriceEntries` is a compile time constant (configurable per runtime) that limits how many price entries can be included in a single submission.

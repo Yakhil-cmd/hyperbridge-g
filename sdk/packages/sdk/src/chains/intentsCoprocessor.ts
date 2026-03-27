@@ -5,7 +5,8 @@ import { hexToU8a, u8aToHex, u8aConcat } from "@polkadot/util"
 import { decodeAddress, keccakAsU8a } from "@polkadot/util-crypto"
 import { numberToBytes, bytesToBigInt } from "viem"
 import { Bytes, Struct, u8, Vector } from "scale-ts"
-import type { BidSubmissionResult, HexString, PackedUserOperation, BidStorageEntry, FillerBid } from "@/types"
+import type { BidSubmissionResult, HexString, PackedUserOperation, BidStorageEntry, FillerBid, PriceInput, Quote } from "@/types"
+import { interpolatePrice } from "@/utils/interpolate"
 import type { SubstrateChain } from "./substrate"
 
 /** Offchain storage key prefix for bids */
@@ -73,6 +74,14 @@ export function decodeUserOpScale(hex: HexString): PackedUserOperation {
 		paymasterAndData: u8aToHex(new Uint8Array(decoded.paymasterAndData)) as HexString,
 		signature: u8aToHex(new Uint8Array(decoded.signature)) as HexString,
 	}
+}
+
+/** RPC response shape from intents_getPairPrices */
+interface RpcPriceEntry {
+	amount: string
+	price: string
+	filler: string
+	timestamp: number
 }
 
 /** RPC response shape from intents_getBidsForOrder */
@@ -246,11 +255,23 @@ export class IntentsCoprocessor {
 					if (result.status.isInBlock || result.status.isFinalized) {
 						resolved = true
 						clearTimeout(timeoutId)
-						resolve({
-							success: true,
-							blockHash: result.status.asInBlock.toHex() as HexString,
-							extrinsicHash: extrinsic.hash.toHex() as HexString,
-						})
+						const txHash = result.status.isInBlock
+							? result.status.asInBlock.toHex()
+							: result.status.asFinalized.toHex()
+
+						// Check for dispatch errors within the finalized/inBlock status
+						if (result.dispatchError) {
+							resolve({
+								success: false,
+								error: `Dispatch error: ${result.dispatchError.toString()}`,
+							})
+						} else {
+							resolve({
+								success: true,
+								blockHash: txHash as HexString,
+								extrinsicHash: extrinsic.hash.toHex() as HexString,
+							})
+						}
 					} else if (result.dispatchError) {
 						resolved = true
 						clearTimeout(timeoutId)
@@ -314,6 +335,79 @@ export class IntentsCoprocessor {
 				error: error instanceof Error ? error.message : "Unknown error",
 			}
 		}
+	}
+
+	/**
+	 * Submits price entries for a recognized token pair on Hyperbridge.
+	 *
+	 * A fee is charged per submission. New entries overwrite previous ones
+	 * for the same (pair_id, filler) combination.
+	 *
+	 * @param pairId - The token pair identifier (H256 / bytes32)
+	 * @param entries - Array of price entries with range and price data
+	 * @returns BidSubmissionResult with success status and block/extrinsic hash
+	 */
+	getMaxPriceEntries(): number {
+		return (this.api.consts.intentsCoprocessor as any).maxPriceEntries.toNumber()
+	}
+
+	async submitPairPrice(pairId: HexString, entries: PriceInput[]): Promise<BidSubmissionResult> {
+		try {
+			// Encode entries as a Vec of { amount, price } structs for the pallet
+			const encodedEntries = entries.map((e) => ({
+				amount: e.amount.toString(),
+				price: e.price.toString(),
+			}))
+
+			const extrinsic = this.api.tx.intentsCoprocessor.submitPairPrice(pairId, encodedEntries)
+			return await this.signAndSendExtrinsic(extrinsic)
+		} catch (error) {
+			return {
+				success: false,
+				error: error instanceof Error ? error.message : "Unknown error",
+			}
+		}
+	}
+
+	/**
+	 * Fetches all price entries for a token pair, groups them by filler,
+	 * runs piecewise linear interpolation on each filler's price curve,
+	 * and returns the interpolated quote at the requested amount from each filler.
+	 *
+	 * @param pairId - The token pair identifier (H256 / bytes32)
+	 * @param amount - The base token amount to get quotes for (human-readable number, e.g. 500 for 500 tokens)
+	 * @returns Array of Quote objects, one per filler who has price entries for this pair
+	 */
+	async getQuotes(pairId: HexString, amount: number): Promise<Quote[]> {
+		const entries: RpcPriceEntry[] = await (this.api as any)._rpcCore.provider.send(
+			"intents_getPairPrices",
+			[pairId],
+		)
+
+		// Filter out price entries older than 24 hours
+		const cutoff = Math.floor(Date.now() / 1000) - 86400
+		const fresh = entries.filter((e) => e.timestamp >= cutoff)
+
+		if (fresh.length === 0) return []
+
+		// Group entries by filler
+		const byFiller = new Map<string, { amount: number; price: number }[]>()
+		for (const entry of fresh) {
+			const points = byFiller.get(entry.filler) ?? []
+			points.push({ amount: parseFloat(entry.amount), price: parseFloat(entry.price) })
+			byFiller.set(entry.filler, points)
+		}
+
+		const quotes: Quote[] = []
+		for (const [filler, points] of byFiller) {
+			// Sort by amount ascending
+			points.sort((a, b) => a.amount - b.amount)
+
+			const interpolated = interpolatePrice(points, amount)
+			quotes.push({ filler, amount: interpolated.toString() })
+		}
+
+		return quotes
 	}
 
 	/**

@@ -53,6 +53,20 @@ pub struct RpcBidInfo {
 	pub user_op: Vec<u8>,
 }
 
+/// A single price entry returned by the RPC.
+/// Amounts and prices are human-readable (divided by 10^18 from on-chain storage).
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct RpcPriceEntry {
+	/// The amount threshold for this price point
+	pub amount: String,
+	/// The price at this amount
+	pub price: String,
+	/// The filler (submitter) address
+	pub filler: String,
+	/// Unix timestamp (seconds) when this entry was submitted
+	pub timestamp: u64,
+}
+
 impl Ord for RpcBidInfo {
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
 		self.filler.cmp(&other.filler)
@@ -154,8 +168,37 @@ impl BidCache {
 	}
 }
 
+/// Format a U256 value with the given number of decimal places into a human-readable
+/// decimal string, preserving fractional digits and trimming trailing zeros.
+/// e.g. format_u256_decimals(U256::from(1_414_500_000_000_000_000_000u128), 18) => "1414.5"
+fn format_u256_decimals(value: primitive_types::U256, decimals: u32) -> String {
+	let divisor = primitive_types::U256::from(10u64).pow(primitive_types::U256::from(decimals));
+	let integer_part = value / divisor;
+	let remainder = value % divisor;
+
+	if remainder.is_zero() {
+		return integer_part.to_string();
+	}
+
+	// Pad remainder to full `decimals` width, then trim trailing zeros
+	let frac = format!("{:0>width$}", remainder, width = decimals as usize);
+	let frac = frac.trim_end_matches('0');
+	format!("{integer_part}.{frac}")
+}
+
 fn runtime_error_into_rpc_error(e: impl std::fmt::Display) -> ErrorObjectOwned {
 	ErrorObject::owned(9877, format!("{e}"), None::<String>)
+}
+
+/// Construct the prefix for iterating a `StorageDoubleMap` by the first key (Blake2_128Concat).
+fn storage_double_map_prefix(pallet: &[u8], storage: &[u8], key1: &H256) -> Vec<u8> {
+	let mut prefix = Vec::new();
+	prefix.extend_from_slice(&sp_core::hashing::twox_128(pallet));
+	prefix.extend_from_slice(&sp_core::hashing::twox_128(storage));
+	let key1_bytes = key1.as_bytes();
+	prefix.extend_from_slice(&sp_core::hashing::blake2_128(key1_bytes));
+	prefix.extend_from_slice(key1_bytes);
+	prefix
 }
 
 /// Construct the storage key prefix for iterating all fillers in the on-chain
@@ -175,6 +218,10 @@ fn bids_storage_prefix(commitment: &H256) -> Vec<u8> {
 pub trait IntentsApi {
 	#[method(name = "intents_getBidsForOrder")]
 	fn get_bids_for_order(&self, commitment: H256) -> RpcResult<Vec<RpcBidInfo>>;
+
+	/// Get all prices for a token pair
+	#[method(name = "intents_getPairPrices")]
+	fn get_pair_prices(&self, pair_id: H256) -> RpcResult<Vec<RpcPriceEntry>>;
 
 	#[subscription(name = "intents_subscribeBids" => "intents_bidNotification", unsubscribe = "intents_unsubscribeBids", item = RpcBidInfo)]
 	async fn subscribe_bids(&self, commitment: Option<H256>) -> SubscriptionResult;
@@ -257,6 +304,52 @@ where
 		}
 
 		Ok(bids.into_iter().collect())
+	}
+
+	fn get_pair_prices(&self, pair_id: H256) -> RpcResult<Vec<RpcPriceEntry>> {
+		let best_hash = self.client.info().best_hash;
+
+		// Iterate all fillers for this pair_id in the Prices double map
+		let prefix = storage_double_map_prefix(b"IntentsCoprocessor", b"Prices", &pair_id);
+		let prefix_key = sp_core::storage::StorageKey(prefix.clone());
+
+		let keys = self
+			.client
+			.storage_keys(best_hash, Some(&prefix_key), None)
+			.map_err(runtime_error_into_rpc_error)?;
+
+		use pallet_intents_coprocessor::types::PriceEntry;
+
+		let mut result = Vec::new();
+		const MAX_FILLERS: usize = 100;
+
+		for key in keys.take(MAX_FILLERS) {
+			// Extract filler H256 from the key (after prefix: blake2_128(filler) + filler)
+			let filler_start = prefix.len() + 16; // 16 bytes for blake2_128
+			if key.0.len() < filler_start + 32 {
+				continue;
+			}
+			let filler_bytes = &key.0[filler_start..filler_start + 32];
+			let filler = format!("0x{}", hex::encode(filler_bytes));
+
+			let data = match self.client.storage(best_hash, &key) {
+				Ok(Some(data)) => data.0,
+				_ => continue,
+			};
+
+			if let Ok(entries) = Vec::<PriceEntry>::decode(&mut &data[..]) {
+				for entry in entries {
+					result.push(RpcPriceEntry {
+						amount: format_u256_decimals(entry.amount, 18),
+						price: format_u256_decimals(entry.price, 18),
+						filler: filler.clone(),
+						timestamp: entry.timestamp,
+					});
+				}
+			}
+		}
+
+		Ok(result)
 	}
 
 	async fn subscribe_bids(

@@ -41,6 +41,9 @@ pub trait WeightInfo {
 	fn update_params() -> Weight;
 	fn sweep_dust() -> Weight;
 	fn update_token_decimals() -> Weight;
+	fn set_storage_deposit_fee() -> Weight;
+	fn submit_pair_price(n: u32) -> Weight;
+	fn set_price_submission_fee() -> Weight;
 }
 
 /// Weights for pallet_intents using the Substrate node and recommended hardware.
@@ -105,6 +108,27 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(2))
 			.saturating_add(T::DbWeight::get().writes(1))
 	}
+
+	/// Storage: StorageDepositFee (r:0 w:1)
+	fn set_storage_deposit_fee() -> Weight {
+		Weight::from_parts(10_000_000, 0)
+			.saturating_add(T::DbWeight::get().writes(1))
+	}
+
+	/// Storage: PriceSubmissionFee (r:1 w:0), Prices (r:0 w:1)
+	fn submit_pair_price(n: u32) -> Weight {
+		Weight::from_parts(50_000_000, 0)
+			.saturating_add(Weight::from_parts(0, 4000))
+			.saturating_add(Weight::from_parts(5_000_000u64.saturating_mul(n as u64), 0))
+			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(T::DbWeight::get().writes(1))
+	}
+
+	/// Storage: PriceSubmissionFee (r:0 w:1)
+	fn set_price_submission_fee() -> Weight {
+		Weight::from_parts(10_000_000, 0)
+			.saturating_add(T::DbWeight::get().writes(1))
+	}
 }
 
 // For backwards compatibility and tests
@@ -126,5 +150,14 @@ impl WeightInfo for () {
 	}
 	fn update_token_decimals() -> Weight {
 		Weight::from_parts(75_000_000, 0)
+	}
+	fn set_storage_deposit_fee() -> Weight {
+		Weight::from_parts(10_000_000, 0)
+	}
+	fn submit_pair_price(_n: u32) -> Weight {
+		Weight::from_parts(50_000_000, 0)
+	}
+	fn set_price_submission_fee() -> Weight {
+		Weight::from_parts(10_000_000, 0)
 	}
 }

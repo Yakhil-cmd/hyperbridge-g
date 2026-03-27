@@ -20,6 +20,7 @@ import {
 import { FillerConfigService } from "@/services/FillerConfigService"
 import { getLogger } from "@/services/Logger"
 import type { SigningAccount } from "@/services/wallet"
+import { FXFiller } from "@/strategies/fx"
 import { Decimal } from "decimal.js"
 
 export class IntentFiller {
@@ -113,6 +114,17 @@ export class IntentFiller {
 			}
 		}
 
+		// Submit initial prices on FX strategies
+		if (this.hyperbridge) {
+			for (const strategy of this.strategies) {
+				if (strategy instanceof FXFiller) {
+					this.logger.info("Submitting initial prices for FX strategy")
+					await strategy.submitInitialPrices(this.hyperbridge)
+					this.logger.info("Initial price submission complete")
+				}
+			}
+		}
+
 		// Set up delegation service on chains where solver selection is active
 		if (chainsWithSolverSelection.length > 0 && this.hyperbridge) {
 			this.delegationService = new DelegationService(this.chainClientManager, this.configService, this.signer)
@@ -159,6 +171,7 @@ export class IntentFiller {
 		if (this.bidStorage && this.hyperbridge) {
 			this.startRetractionSweep()
 		}
+
 	}
 
 	/**

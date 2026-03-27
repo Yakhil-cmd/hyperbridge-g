@@ -28,6 +28,7 @@ use frame_system::RawOrigin;
 use ismp::host::StateMachine;
 use primitive_types::{H160, H256, U256};
 use sp_runtime::traits::ConstU32;
+use types::PriceInput;
 
 #[benchmarks(
     where
@@ -183,6 +184,56 @@ mod benchmarks {
 		#[extrinsic_call]
 		_(origin as T::RuntimeOrigin, state_machine, updates);
 
+		Ok(())
+	}
+
+	#[benchmark]
+	fn set_storage_deposit_fee() -> Result<(), BenchmarkError> {
+		let origin =
+			T::GovernanceOrigin::try_successful_origin().map_err(|_| BenchmarkError::Weightless)?;
+
+		#[extrinsic_call]
+		_(origin as T::RuntimeOrigin, 1000u32.into());
+
+		assert_eq!(StorageDepositFee::<T>::get(), 1000u32.into());
+		Ok(())
+	}
+
+	#[benchmark]
+	fn submit_pair_price(n: Linear<1, 100>) {
+		let caller: T::AccountId = whitelisted_caller();
+		let pair_id = H256::repeat_byte(0xaa);
+
+		let balance = BalanceOf::<T>::from(u32::MAX);
+		<T as Config>::Currency::make_free_balance_be(&caller, balance);
+
+		PriceSubmissionFee::<T>::put(<T as Config>::Currency::minimum_balance());
+
+		let count = n.min(T::MaxPriceEntries::get());
+		let mut entries_vec = vec![];
+		for i in 0..count {
+			entries_vec
+				.push(PriceInput { amount: U256::from(i * 1000), price: U256::from(2000 + i) });
+		}
+		let entries: BoundedVec<PriceInput, T::MaxPriceEntries> =
+			entries_vec.try_into().expect("entries fit in bounds");
+
+		#[extrinsic_call]
+		_(RawOrigin::Signed(caller.clone()), pair_id, entries);
+
+		let filler = H256::from_slice(&caller.encode()[..32]);
+		assert!(Prices::<T>::get(&pair_id, &filler).is_some());
+	}
+
+	#[benchmark]
+	fn set_price_submission_fee() -> Result<(), BenchmarkError> {
+		let origin =
+			T::GovernanceOrigin::try_successful_origin().map_err(|_| BenchmarkError::Weightless)?;
+
+		#[extrinsic_call]
+		_(origin as T::RuntimeOrigin, 2000u32.into());
+
+		assert_eq!(PriceSubmissionFee::<T>::get(), 2000u32.into());
 		Ok(())
 	}
 

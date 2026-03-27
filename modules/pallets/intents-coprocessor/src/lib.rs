@@ -28,21 +28,24 @@ use alloc::vec::Vec;
 use codec::Encode as _;
 use frame_support::{
 	ensure,
-	traits::{Currency, ReservableCurrency},
-	BoundedVec,
+	traits::{Currency, ExistenceRequirement, ReservableCurrency},
+	BoundedVec, PalletId,
 };
 use ismp::{
 	dispatcher::{DispatchPost, DispatchRequest, FeeMetadata, IsmpDispatcher},
-	host::StateMachine,
+	host::{IsmpHost, StateMachine},
 };
 use polkadot_sdk::*;
 use primitive_types::{H160, H256};
 use sp_core::Get;
 use sp_io::offchain_index;
-use sp_runtime::traits::{ConstU32, Zero};
+use sp_runtime::traits::{AccountIdConversion, ConstU32, Zero};
 pub use weights::WeightInfo;
 
-use types::{Bid, GatewayInfo, IntentGatewayParams, RequestKind, TokenDecimalsUpdate, TokenInfo};
+use types::{
+	Bid, GatewayInfo, IntentGatewayParams, PriceEntry, PriceInput, RequestKind,
+	TokenDecimalsUpdate, TokenInfo,
+};
 
 // Re-export pallet items so that they can be accessed from the crate namespace.
 pub use pallet::*;
@@ -62,6 +65,7 @@ pub fn offchain_bid_key_raw(commitment: &H256, filler_encoded: &[u8]) -> Vec<u8>
 pub mod pallet {
 	use super::*;
 	use crate::alloc::string::ToString;
+	use alloc::vec;
 	use frame_support::pallet_prelude::*;
 	use frame_system::pallet_prelude::*;
 
@@ -85,6 +89,13 @@ pub mod pallet {
 
 		/// Origin that can perform governance actions
 		type GovernanceOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+
+		/// Treasury pallet ID for receiving price submission fees
+		type TreasuryAccount: Get<PalletId>;
+
+		/// Maximum number of price entries per submission
+		#[pallet::constant]
+		type MaxPriceEntries: Get<u32>;
 
 		/// Weight information for extrinsics in this pallet
 		type WeightInfo: WeightInfo;
@@ -119,6 +130,25 @@ pub mod pallet {
 	pub type Gateways<T: Config> =
 		StorageMap<_, Blake2_128Concat, StateMachine, GatewayInfo, OptionQuery>;
 
+	/// Price entries per (pair_id, filler). Each submission overwrites the previous entries.
+	#[pallet::storage]
+	pub type Prices<T: Config> = StorageDoubleMap<
+		_,
+		Blake2_128Concat,
+		H256, // pair_id
+		Blake2_128Concat,
+		H256, // filler (H256 encoded from AccountId)
+		BoundedVec<PriceEntry, T::MaxPriceEntries>,
+		OptionQuery,
+	>;
+
+	/// Fee charged per price submission, configurable via governance
+	#[pallet::storage]
+	pub type PriceSubmissionFee<T: Config> = StorageValue<_, BalanceOf<T>, ValueQuery>;
+
+	#[pallet::hooks]
+	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> where T::AccountId: From<[u8; 32]> {}
+
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
 	pub enum Event<T: Config> {
@@ -147,6 +177,10 @@ pub mod pallet {
 		},
 		/// Storage deposit fee was updated
 		StorageDepositFeeUpdated { fee: BalanceOf<T> },
+		/// Prices were submitted for a token pair
+		PriceSubmitted { submitter: T::AccountId, pair_id: H256, fee: BalanceOf<T> },
+		/// Price submission fee was updated
+		PriceSubmissionFeeUpdated { fee: BalanceOf<T> },
 	}
 
 	#[pallet::error]
@@ -163,6 +197,8 @@ pub mod pallet {
 		InvalidUserOp,
 		/// Failed to dispatch cross-chain request
 		DispatchFailed,
+		/// No price entries were provided
+		EmptyPriceEntries,
 	}
 
 	#[pallet::call]
@@ -433,13 +469,78 @@ pub mod pallet {
 		/// # Parameters
 		/// - `fee`: The new storage deposit fee
 		#[pallet::call_index(6)]
-		#[pallet::weight(T::DbWeight::get().writes(1))]
+		#[pallet::weight(T::WeightInfo::set_storage_deposit_fee())]
 		pub fn set_storage_deposit_fee(origin: OriginFor<T>, fee: BalanceOf<T>) -> DispatchResult {
 			T::GovernanceOrigin::ensure_origin(origin)?;
 
 			StorageDepositFee::<T>::put(fee);
 
 			Self::deposit_event(Event::StorageDepositFeeUpdated { fee });
+
+			Ok(())
+		}
+
+		/// Submit prices for a token pair.
+		///
+		/// A fee is charged on each submission. New entries overwrite any
+		/// previous entries for the same (pair_id, filler) combination.
+		/// Each entry includes a timestamp so the frontend can filter stale prices.
+		///
+		/// Each entry in `entries` specifies a base token amount threshold and the
+		/// corresponding price of the base token in terms of the quote token.
+		#[pallet::call_index(7)]
+		#[pallet::weight(T::WeightInfo::submit_pair_price(entries.len() as u32))]
+		pub fn submit_pair_price(
+			origin: OriginFor<T>,
+			pair_id: H256,
+			entries: BoundedVec<PriceInput, T::MaxPriceEntries>,
+		) -> DispatchResult {
+			let submitter = ensure_signed(origin)?;
+
+			ensure!(!entries.is_empty(), Error::<T>::EmptyPriceEntries);
+
+			let fee = PriceSubmissionFee::<T>::get();
+			if !fee.is_zero() {
+				let treasury: T::AccountId = T::TreasuryAccount::get().into_account_truncating();
+				<T as Config>::Currency::transfer(
+					&submitter,
+					&treasury,
+					fee,
+					ExistenceRequirement::KeepAlive,
+				)
+				.map_err(|_| Error::<T>::InsufficientBalance)?;
+			}
+
+			let now = T::Dispatcher::default().timestamp().as_secs();
+			let filler: H256 = H256::from_slice(&submitter.encode()[..32]);
+
+			let price_entries: BoundedVec<PriceEntry, T::MaxPriceEntries> = entries
+				.iter()
+				.map(|input| PriceEntry {
+					amount: input.amount,
+					price: input.price,
+					timestamp: now,
+				})
+				.collect::<Vec<_>>()
+				.try_into()
+				.expect("same length as input; qed");
+
+			Prices::<T>::insert(&pair_id, &filler, price_entries);
+
+			Self::deposit_event(Event::PriceSubmitted { submitter, pair_id, fee });
+
+			Ok(())
+		}
+
+		/// Set the fee charged per price submission
+		#[pallet::call_index(10)]
+		#[pallet::weight(T::WeightInfo::set_price_submission_fee())]
+		pub fn set_price_submission_fee(origin: OriginFor<T>, fee: BalanceOf<T>) -> DispatchResult {
+			T::GovernanceOrigin::ensure_origin(origin)?;
+
+			PriceSubmissionFee::<T>::put(fee);
+
+			Self::deposit_event(Event::PriceSubmissionFeeUpdated { fee });
 
 			Ok(())
 		}

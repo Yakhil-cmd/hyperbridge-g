@@ -9,10 +9,11 @@ import {
 	IntentsCoprocessor,
 	adjustDecimals,
 	ADDRESS_ZERO,
+	type PriceInput,
 } from "@hyperbridge/sdk"
 import { ChainClientManager, ContractInteractionService } from "@/services"
 import { FillerConfigService } from "@/services/FillerConfigService"
-import { formatUnits } from "viem"
+import { formatUnits, parseUnits, keccak256, encodePacked } from "viem"
 import { getLogger } from "@/services/Logger"
 import { ConfirmationPolicy, FillerPricePolicy } from "@/config/interpolated-curve"
 import { type CachedPairClassification } from "@/services/CacheService"
@@ -60,6 +61,8 @@ export class FXFiller implements FillerStrategy {
 	private askPricePolicy: FillerPricePolicy
 	/** Maps chain identifier → exotic token address (e.g. cNGN on each supported chain) */
 	private exoticTokenAddresses: Record<string, HexString>
+	/** Maps chain identifier → stablecoin address used by this strategy (e.g. USDC or USDT) */
+	private stablecoinAddresses: Record<string, HexString>
 	private maxOrderUsd: Decimal
 	private signer: SigningAccount
 	private logger = getLogger("fx-simplex")
@@ -81,6 +84,9 @@ export class FXFiller implements FillerStrategy {
 	 *                                the filler will only size its outputs as if the order were $5,000.
 	 * @param exoticTokenAddresses   Map of chain identifier → exotic token address.
 	 *                                Example: `{ "EVM-56": "0xabc..." }` for cNGN on BSC.
+	 * @param stablecoinAddresses    Map of chain identifier → stablecoin address used by this strategy.
+	 *                                Example: `{ "EVM-56": "0xdef..." }` for USDC on BSC.
+	 *                                When USDT support is needed, just pass the USDT address instead.
 	 * @param confirmationPolicy     Optional per-chain confirmation policy for cross-chain orders.
 	 *                                If absent, no confirmation waiting is required.
 	 */
@@ -93,6 +99,7 @@ export class FXFiller implements FillerStrategy {
 		askPricePolicy: FillerPricePolicy,
 		maxOrderUsdStr: string,
 		exoticTokenAddresses: Record<string, HexString>,
+		stablecoinAddresses: Record<string, HexString>,
 		confirmationPolicy?: ConfirmationPolicy,
 	) {
 		this.configService = configService
@@ -101,6 +108,7 @@ export class FXFiller implements FillerStrategy {
 		this.bidPricePolicy = bidPricePolicy
 		this.askPricePolicy = askPricePolicy
 		this.exoticTokenAddresses = exoticTokenAddresses
+		this.stablecoinAddresses = stablecoinAddresses
 		this.maxOrderUsd = new Decimal(maxOrderUsdStr)
 		if (this.maxOrderUsd.lte(0)) {
 			throw new Error("FXFiller maxOrderUsd must be greater than 0")
@@ -112,6 +120,143 @@ export class FXFiller implements FillerStrategy {
 					confirmationPolicy.getConfirmationBlocks(chainId, new Decimal(amountUsd)),
 			}
 		}
+	}
+
+	/**
+	 * Get the stablecoin address configured for this strategy on the given chain.
+	 */
+	private getUsdToken(chain: string): HexString {
+		const addr = this.stablecoinAddresses[chain]
+		if (!addr) {
+			throw new Error(`Stablecoin address not configured for chain ${chain}`)
+		}
+		return addr
+	}
+
+	/**
+	 * Compute pair ID from token symbols: keccak256("baseSymbol/quoteSymbol")
+	 */
+	private computeSymbolPairId(baseSymbol: string, quoteSymbol: string): HexString {
+		return keccak256(encodePacked(["string"], [`${baseSymbol}/${quoteSymbol}`])) as HexString
+	}
+
+	/**
+	 * Submit initial prices for both ask and bid directions.
+	 * Called once during filler initialization to publish the strategy's
+	 * prices on-chain before the filler starts processing orders.
+	 *
+	 * - Ask pair (stable/exotic): submitted with askPricePolicy entries
+	 *   Ranges in stable amounts, price = exotic tokens per 1 stable
+	 * - Bid pair (exotic/stable): submitted with bidPricePolicy entries
+	 *   Ranges in exotic amounts, price = stable tokens per 1 exotic
+	 */
+	async submitInitialPrices(coprocessor: Promise<IntentsCoprocessor>): Promise<void> {
+		try {
+			const chain = Object.keys(this.exoticTokenAddresses)[0]
+			const exoticAddress = this.exoticTokenAddresses[chain]
+			const stableAddress = this.getUsdToken(chain)
+
+			const [stableSymbol, exoticSymbol] = await Promise.all([
+				this.contractService.getTokenSymbol(stableAddress, chain),
+				this.contractService.getTokenSymbol(exoticAddress, chain),
+			])
+
+			this.logger.info({ stableSymbol, exoticSymbol }, "Resolved token symbols for price submission")
+
+			const cp = await coprocessor
+
+			// Query the on-chain max price entries per extrinsic
+			const maxEntries = cp.getMaxPriceEntries()
+			this.logger.info({ maxEntries }, "On-chain MaxPriceEntries")
+
+			// Ask pair
+			const askPairId = this.computeSymbolPairId(stableSymbol, exoticSymbol)
+			const askEntries = this.buildAskPriceEntries()
+			await this.submitEntriesInChunks(cp, askPairId, askEntries, maxEntries, "ask")
+
+			// Bid pair
+			const bidPairId = this.computeSymbolPairId(exoticSymbol, stableSymbol)
+			const bidEntries = this.buildBidPriceEntries()
+			await this.submitEntriesInChunks(cp, bidPairId, bidEntries, maxEntries, "bid")
+		} catch (err) {
+			this.logger.error({ err }, "Error submitting initial prices")
+		}
+	}
+
+	/**
+	 * Submit price entries in chunks respecting the on-chain MaxPriceEntries limit.
+	 */
+	private async submitEntriesInChunks(
+		cp: IntentsCoprocessor,
+		pairId: HexString,
+		entries: PriceInput[],
+		maxEntries: number,
+		direction: string,
+	): Promise<void> {
+		if (entries.length === 0) return
+
+		const chunks: PriceInput[][] = []
+		for (let i = 0; i < entries.length; i += maxEntries) {
+			chunks.push(entries.slice(i, i + maxEntries))
+		}
+
+		this.logger.info(
+			{ pairId, direction, totalEntries: entries.length, chunks: chunks.length, maxEntries },
+			"Submitting price entries",
+		)
+
+		for (let i = 0; i < chunks.length; i++) {
+			const result = await cp.submitPairPrice(pairId, chunks[i])
+			if (result.success) {
+				this.logger.info(
+					{ pairId, direction, chunk: i + 1, of: chunks.length, blockHash: result.blockHash, entryCount: chunks[i].length },
+					"Price chunk submitted",
+				)
+			} else {
+				this.logger.error(
+					{ pairId, direction, chunk: i + 1, of: chunks.length, error: result.error },
+					"Failed to submit price chunk",
+				)
+			}
+		}
+	}
+
+	/**
+	 * Convert the ask curve points into on-chain PriceInput entries.
+	 * For the ask pair (stable/exotic):
+	 *   - amount = stable (USD) threshold
+	 *   - price = exotic tokens per 1 stable
+	 */
+	private buildAskPriceEntries(): PriceInput[] {
+		const points = this.askPricePolicy.getPoints()
+		if (points.length === 0) return []
+
+		const decimals = 18
+		return points.map((pt) => ({
+			amount: parseUnits(pt.amount.toString(), decimals),
+			price: parseUnits(pt.price.toString(), decimals),
+		}))
+	}
+
+	/**
+	 * Convert the bid curve points into on-chain PriceInput entries.
+	 * For the bid pair (exotic/stable):
+	 *   - amount = exotic token threshold (USD amount × exoticPerUsd)
+	 *   - price = stable tokens per 1 exotic (1 / exoticPerUsd)
+	 */
+	private buildBidPriceEntries(): PriceInput[] {
+		const points = this.bidPricePolicy.getPoints()
+		if (points.length === 0) return []
+
+		const decimals = 18
+		return points.map((pt) => {
+			const exoticAmount = pt.amount.mul(pt.price)
+			const stablePerExotic = new Decimal(1).div(pt.price)
+			return {
+				amount: parseUnits(exoticAmount.toFixed(0), decimals),
+				price: parseUnits(stablePerExotic.toFixed(decimals), decimals),
+			}
+		})
 	}
 
 	async canFill(order: Order): Promise<boolean> {
